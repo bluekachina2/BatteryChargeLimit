@@ -498,10 +498,7 @@ class MainActivity : AppCompatActivity() {
         if (controlFile == "/sys/module/qpnp_adaptive_charge/parameters/upper_limit") {
             // For Motorola adaptive charging, show the live values selected in the
             // app rather than the static control-file defaults from control_files.json.
-            val enabled = settings.getBoolean(CHARGE_LIMIT_ENABLED, false)
-            val upperLimit = if (enabled) settings.getInt(LIMIT, Constants.DEFAULT_LIMIT_PC).toString() else "-1"
-            val lowerLimit = if (enabled) settings.getInt(MIN, (settings.getInt(LIMIT, Constants.DEFAULT_LIMIT_PC) - 2).coerceAtLeast(0)).toString() else "-1"
-            statusCTRLData.text = "$controlFile, $upperLimit, $lowerLimit"
+            statusCTRLData.text = "force_charger_suspend (app-enforced limit)"
         } else {
             statusCTRLData.text = String.format("%s, %s, %s",
                     controlFile,

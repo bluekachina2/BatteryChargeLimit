@@ -65,7 +65,11 @@ class BatteryReceiver(private val service: ForegroundService) : BroadcastReceive
         lastState = -1
         backOffTime = CHARGING_CHANGE_TOLERANCE_MS
         limitPercentage = settings.getInt(LIMIT, 80)
-        rechargePercentage = settings.getInt(MIN, limitPercentage - 2)
+        rechargePercentage = if (Utils.isMotorolaAdaptiveCharge(service)) {
+            Utils.getMotorolaRechargeLevel(service)
+        } else {
+            settings.getInt(MIN, limitPercentage - 2)
+        }
         // manually fire onReceive() to update state if service is enabled
         onReceive(service, service.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))!!)
     }
@@ -146,7 +150,9 @@ class BatteryReceiver(private val service: ForegroundService) : BroadcastReceive
                 service.enableAutoReset()
                 applyChargeMode(Utils.CHARGE_OFF)
 
-                if (preferences.getBoolean(PrefsFragment.KEY_DISABLE_AUTO_RECHARGE, false)) {
+                // Motorola needs the service alive to release the suspended charger
+                if (preferences.getBoolean(PrefsFragment.KEY_DISABLE_AUTO_RECHARGE, false)
+                        && !Utils.isMotorolaAdaptiveCharge(service)) {
                     Utils.stopService(service, false)
                 }
 
@@ -157,6 +163,11 @@ class BatteryReceiver(private val service: ForegroundService) : BroadcastReceive
                 service.setNotificationActionText(service.getString(R.string.dismiss))
             } else if (currentStatus == BatteryManager.BATTERY_STATUS_CHARGING
                     && prefs.getBoolean(PrefsFragment.KEY_ENFORCE_CHARGE_LIMIT, true)) {
+                if (Utils.isMotorolaAdaptiveCharge(service)) {
+                    // cycling on/off would only let more charge in; just suspend again
+                    applyChargeMode(Utils.CHARGE_OFF)
+                    return
+                }
                 //Double the back off time with every unsuccessful round up to MAX_BACK_OFF_TIME
                 backOffTime = (backOffTime * 2).coerceAtMost(MAX_BACK_OFF_TIME)
                 Log.d("Charging State", "Fixing state w. CHARGE_ON/CHARGE_OFF " + this.hashCode()

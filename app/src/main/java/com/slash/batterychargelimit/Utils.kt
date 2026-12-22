@@ -45,6 +45,9 @@ object Utils {
     private const val MOTOROLA_LOWER_LIMIT_FILE = "/sys/module/qpnp_adaptive_charge/parameters/lower_limit"
     private const val MOTOROLA_FORCE_CHARGER_SUSPEND_FILE = "/sys/devices/platform/soc/soc:qcom,pmic_glink/soc:qcom,pmic_glink:qcom,battery_charger/force_charger_suspend"
 
+    /** True while the charge limit (not the manual switch) is holding the charger suspended. */
+    private const val MOTOROLA_LIMIT_HOLD = "motorola_limit_hold"
+
     // remember pending state change
     private var changePending: Long = 0
 
@@ -148,36 +151,29 @@ object Utils {
 
         val file = getCtrlFileData(context)
         val isMotorolaAdaptiveCharge = file == MOTOROLA_UPPER_LIMIT_FILE
-        // The Edge 50 Pro reliably enforces the upper threshold on its own.
-        // Keep lower_limit at -1: writing it can clear the driver's blocking
-        // vote. CHARGE_ON clears the upper limit; CHARGE_OFF applies the limit.
-        val newState = if (isMotorolaAdaptiveCharge) {
-            if (chargeMode == CHARGE_ON) {
-                "-1"
-            } else {
-                getSettings(context).getInt(LIMIT, Constants.DEFAULT_LIMIT_PC).toString()
-            }
-        } else if (chargeMode == CHARGE_ON) {
+        // Writing upper_limit does not reliably stop charging on the Edge 50 Pro,
+        // so the app enforces the limit itself with force_charger_suspend.
+        if (isMotorolaAdaptiveCharge) {
+            setChangePending()
+            getSettings(context).edit()
+                    .putBoolean(MOTOROLA_LIMIT_HOLD, chargeMode == CHARGE_OFF).apply()
+            writeMotorolaSuspend(context)
+            return
+        }
+
+        val newState = if (chargeMode == CHARGE_ON) {
             getCtrlEnabledData(context)
         } else {
             getCtrlDisabledData(context)
         }
 
-        // Motorola's upper_limit is a writable sysfs parameter, not a mount
-        // point. Apply the single upper threshold used by the working driver path.
         val switchCommands: Array<String>
-        if (isMotorolaAdaptiveCharge || cfInitialized) {
+        if (cfInitialized) {
             switchCommands = arrayOf("echo \"$newState\" > $file")
         } else {
             cfInitialized = true
             switchCommands = arrayOf("mount -o rw,remount $file", "chmod u+w $file",
                     "echo \"$newState\" > $file")
-        }
-
-        if (isMotorolaAdaptiveCharge) {
-            setChangePending()
-            runMotorolaCommands(switchCommands, "adaptive-charge upper-limit write")
-            return
         }
 
         if (alwaysWrite) {
@@ -194,67 +190,63 @@ object Utils {
         }
     }
 
-    /**
-     * Verify that the kernel driver still has the values saved by the app.
-     * Restore them only when a mismatch is found (for example after a driver reset).
-     */
-    fun verifyMotorolaAdaptiveChargeState(context: Context) {
-        if (!isMotorolaAdaptiveCharge(context)) return
+    fun isMotorolaLimitHolding(context: Context): Boolean {
+        return isMotorolaAdaptiveCharge(context)
+                && getSettings(context).getBoolean(MOTOROLA_LIMIT_HOLD, false)
+    }
 
+    fun clearMotorolaLimitHold(context: Context) {
+        getSettings(context).edit().putBoolean(MOTOROLA_LIMIT_HOLD, false).apply()
+    }
+
+    /** Recharge point; "no recharge" (0) would never release the charger, so use limit - 5. */
+    fun getMotorolaRechargeLevel(context: Context): Int {
         val settings = getSettings(context)
-        if (!settings.getBoolean(CHARGE_LIMIT_ENABLED, false)) return
         val limit = settings.getInt(LIMIT, Constants.DEFAULT_LIMIT_PC)
-        val batteryIntent = context.applicationContext.registerReceiver(
-                null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        if (batteryIntent == null || getBatteryLevel(batteryIntent) < limit) return
-
-        runMotorolaCommands(
-                arrayOf("cat $MOTOROLA_UPPER_LIMIT_FILE"),
-                "adaptive-charge upper-limit read",
-                minOutputLines = 1
-        ) { exitCode, output ->
-            if (exitCode != 0 || output.isEmpty()) {
-                Log.w(TAG, "Unable to read Motorola upper threshold after root-shell retry")
-                return@runMotorolaCommands
-            }
-            val actualUpper = output[0].trim()
-            if (actualUpper != limit.toString()) {
-                Log.w(TAG, "Motorola upper threshold differs from saved limit " +
-                        "(upper=$actualUpper/$limit); restoring upper threshold")
-                changeState(context, CHARGE_OFF)
-            }
-        }
+        val min = settings.getInt(MIN, limit - 2)
+        return if (min > 0) min else limit - 5
     }
 
     /**
-     * Toggle the Motorola Qualcomm charger suspend control independently of
-     * the adaptive upper/lower charge thresholds. The value semantics (1=suspend,
-     * 0=normal) were verified on a Motorola Edge 50 Pro.
+     * The only place that writes force_charger_suspend (1=suspend, 0=normal).
+     * With the limit enabled the limit decides; otherwise the manual switch does.
      */
+    private fun writeMotorolaSuspend(context: Context) {
+        val settings = getSettings(context)
+        val suspend = if (settings.getBoolean(CHARGE_LIMIT_ENABLED, false)) {
+            settings.getBoolean(MOTOROLA_LIMIT_HOLD, false)
+        } else {
+            settings.getBoolean(DISABLE_CHARGE_NOW, false)
+        }
+        val value = if (suspend) "1" else "0"
+        runMotorolaCommands(
+                arrayOf("echo \"$value\" > $MOTOROLA_FORCE_CHARGER_SUSPEND_FILE"),
+                "force_charger_suspend=$value"
+        )
+    }
+
+    /**
+     * Run periodically by the service: enforce the limit and rewrite the wanted
+     * state in case the driver reset it.
+     */
+    fun verifyMotorolaAdaptiveChargeState(context: Context) {
+        if (!isMotorolaAdaptiveCharge(context)) return
+        if (!getSettings(context).getBoolean(CHARGE_LIMIT_ENABLED, false)) return
+        reapplyMotorolaChargeState(context)
+    }
+
     fun setChargeNow(context: Context, disabled: Boolean) {
         if (getCtrlFileData(context) == MOTOROLA_UPPER_LIMIT_FILE) {
-            val value = if (disabled) "1" else "0"
-            executor.submit {
-                runMotorolaCommands(
-                        arrayOf("echo \"$value\" > $MOTOROLA_FORCE_CHARGER_SUSPEND_FILE"),
-                        "force_charger_suspend=$value"
-                ) { exitCode, _ ->
-                    if (exitCode != 0) {
-                        Log.e(TAG, "Unable to set Motorola force_charger_suspend=$value after root-shell retry")
-                    } else {
-                        Log.i(TAG, "Motorola force_charger_suspend set to $value")
-                    }
-                }
-            }
+            getSettings(context).edit().putBoolean(DISABLE_CHARGE_NOW, disabled).apply()
+            writeMotorolaSuspend(context)
         } else {
             changeState(context, if (disabled) CHARGE_OFF else CHARGE_ON)
         }
     }
 
     /**
-     * Reapply the saved Motorola adaptive-charge thresholds and immediate
-     * charge-suspend state. The driver may initialize after BOOT_COMPLETED and
-     * reset its module parameters, so the foreground service retries this.
+     * Apply the limit to the current battery level. Between the recharge point and
+     * the limit the previous decision is kept.
      *
      * @return true when the selected control file is Motorola's adaptive driver.
      */
@@ -264,17 +256,21 @@ object Utils {
         val limit = settings.getInt(LIMIT, Constants.DEFAULT_LIMIT_PC)
         val batteryIntent = context.applicationContext.registerReceiver(
                 null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        val batteryLevel = if (batteryIntent != null) getBatteryLevel(batteryIntent) else -1
-        changeState(context, if (batteryLevel >= limit) CHARGE_OFF else CHARGE_ON)
-        applyChargeNowState(context)
-        Log.i(TAG, "Reapplied saved Motorola upper threshold and immediate-stop settings")
+        val level = if (batteryIntent != null) getBatteryLevel(batteryIntent) else -1
+        if (settings.getBoolean(CHARGE_LIMIT_ENABLED, false) && level >= limit) {
+            changeState(context, CHARGE_OFF)
+        } else if (level < getMotorolaRechargeLevel(context)) {
+            changeState(context, CHARGE_ON)
+        } else {
+            writeMotorolaSuspend(context)
+        }
         return true
     }
 
-    /** Reapply the persisted immediate-stop switch after Android has booted. */
+    /** Reapply the persisted switch state after Android has booted. */
     fun applyChargeNowState(context: Context) {
         if (getCtrlFileData(context) == MOTOROLA_UPPER_LIMIT_FILE) {
-            setChargeNow(context, getSettings(context).getBoolean(DISABLE_CHARGE_NOW, false))
+            writeMotorolaSuspend(context)
         }
     }
 
@@ -416,7 +412,8 @@ object Utils {
         if (!enabled) return
 
         // Preserve the existing auto-recharge preference behavior.
-        if (getPrefs(appContext).getBoolean(PrefsFragment.KEY_DISABLE_AUTO_RECHARGE, false)) {
+        if (getPrefs(appContext).getBoolean(PrefsFragment.KEY_DISABLE_AUTO_RECHARGE, false)
+                && !isMotorolaAdaptiveCharge(appContext)) {
             changeState(appContext, CHARGE_ON)
         }
 
@@ -428,7 +425,10 @@ object Utils {
         }
         Log.i(TAG, "Charge-limit service start; pluggedIn=$pluggedIn, running=${ForegroundService.isRunning}")
 
-        if (!pluggedIn || ForegroundService.isRunning || !serviceStartPending.compareAndSet(false, true)) return
+        // Android 8+ does not deliver "power connected" to manifest receivers, so the
+        // service has to be running already when the charger is plugged in later.
+        if ((!pluggedIn && !isMotorolaLimitHolding(appContext) && Build.VERSION.SDK_INT < Build.VERSION_CODES.O)
+                || ForegroundService.isRunning || !serviceStartPending.compareAndSet(false, true)) return
 
         try {
             val serviceIntent = Intent(appContext, ForegroundService::class.java)
@@ -468,7 +468,8 @@ object Utils {
             ForegroundService.ignoreAutoReset()
         }
         context.stopService(Intent(context, ForegroundService::class.java))
-        if(!getPrefs(context).getBoolean(PrefsFragment.KEY_DISABLE_AUTO_RECHARGE, false)) {
+        if (isMotorolaAdaptiveCharge(context)
+                || !getPrefs(context).getBoolean(PrefsFragment.KEY_DISABLE_AUTO_RECHARGE, false)) {
             changeState(context, CHARGE_ON)
         }
         // display service disabled Toast message if not disabled in settings
