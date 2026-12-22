@@ -94,6 +94,8 @@ class BatteryReceiver(private val service: ForegroundService) : BroadcastReceive
      * NOT to be called if charging is expected to be disabled!
      */
     private fun stopIfUnplugged() {
+        // on Android 8+ a stopped service would not be restarted on plug-in
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) return
         // save the state that caused this function call
         val triggerState = lastState
         handler.postDelayed({
