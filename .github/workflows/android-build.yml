@@ -3,7 +3,7 @@ name: Android build
 on:
   push:
     branches:
-      - fix/android14-boot-charge-limit
+      - master
   workflow_dispatch:
 
 jobs:
