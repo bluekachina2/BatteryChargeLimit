@@ -3,6 +3,7 @@
     package="com.slash.batterychargelimit">
 
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <!--<uses-permission android:name="android.permission.BATTERY_STATS"/>-->
     <uses-permission android:name="android.permission.RESET_BATTERY_STATS"/>
 
@@ -40,7 +41,7 @@
             android:windowSoftInputMode="stateAlwaysHidden"
             android:theme="@style/AppThemeLight.NoActionBar"/>
 
-        <receiver android:name=".receivers.BootReceiver">
+        <receiver android:name=".receivers.BootReceiver" android:enabled="true" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
@@ -82,7 +83,7 @@
             </intent-filter>
         </receiver>
 
-        <service android:name=".ForegroundService" />
+        <service android:name=".ForegroundService" android:enabled="true" android:exported="false" />
 
     </application>
 </manifest>

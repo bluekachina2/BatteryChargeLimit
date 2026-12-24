@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.os.BatteryManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.preference.PreferenceManager
@@ -14,6 +15,7 @@ import android.widget.Toast
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import com.slash.batterychargelimit.Constants.CHARGE_LIMIT_ENABLED
+import com.slash.batterychargelimit.Constants.DISABLE_CHARGE_NOW
 import com.slash.batterychargelimit.Constants.CHARGE_OFF_KEY
 import com.slash.batterychargelimit.Constants.CHARGE_ON_KEY
 import com.slash.batterychargelimit.Constants.CHARGING_CHANGE_TOLERANCE_MS
@@ -32,11 +34,23 @@ import java.io.InputStreamReader
 import java.nio.charset.Charset
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 object Utils {
     private val TAG = Utils::class.java.simpleName
+    private val serviceStartPending = AtomicBoolean(false)
     const val CHARGE_ON = 0
     const val CHARGE_OFF = 1
+    private const val MOTOROLA_UPPER_LIMIT_FILE = "/sys/module/qpnp_adaptive_charge/parameters/upper_limit"
+    private const val MOTOROLA_LOWER_LIMIT_FILE = "/sys/module/qpnp_adaptive_charge/parameters/lower_limit"
+    private const val MOTOROLA_FORCE_CHARGER_SUSPEND_FILE = "/sys/devices/platform/soc/soc:qcom,pmic_glink/soc:qcom,pmic_glink:qcom,battery_charger/force_charger_suspend"
+
+    /** True while the charge limit (not the manual switch) is holding the charger suspended. */
+    private const val MOTOROLA_LIMIT_HOLD = "motorola_limit_hold"
+
+    // Toggling suspend off/on is rate limited, in case the status stays "charging"
+    private const val MOTOROLA_REARM_INTERVAL_MS = 60_000L
+    private var lastMotorolaRearm = 0L
 
     // remember pending state change
     private var changePending: Long = 0
@@ -64,17 +78,93 @@ object Utils {
 
     var suShell: Shell.Interactive = Shell.Builder().setWantSTDERR(false).useSU().open()
 
+    init {
+        Log.i(TAG, "Utils initialized; persistent root shell opened")
+    }
+
+    @Synchronized
     fun refreshSu() {
+        Log.i(TAG, "Reopening persistent root shell")
         suShell = Shell.Builder().setWantSTDERR(false).useSU().open()
+        Log.i(TAG, "Persistent root shell reopened")
+    }
+
+    /**
+     * Run a Motorola sysfs command through the persistent root shell. A shell
+     * created during early boot can become unusable; recreate it and retry once
+     * when the command fails or a required read result is missing.
+     */
+    private fun runMotorolaCommands(
+            commands: Array<String>,
+            description: String,
+            minOutputLines: Int = 0,
+            retry: Boolean = true,
+            onResult: (Int, List<String>) -> Unit = { _, _ -> }
+    ) {
+        val shell = suShell
+        Log.i(TAG, "Motorola root command queued ($description): " + commands.joinToString(" ; "))
+        try {
+            shell.addCommand(commands, 0, object : Shell.OnCommandResultListener {
+                override fun onCommandResult(commandCode: Int, exitCode: Int, output: List<String>) {
+                    val failed = exitCode != 0 || output.size < minOutputLines
+                    Log.i(TAG, "Motorola root command completed ($description, exit=$exitCode, outputLines=${output.size}): " +
+                            output.joinToString(" | "))
+                    if (failed && retry) {
+                        Log.w(TAG, "Motorola root-shell command failed ($description, exit=$exitCode); reopening root shell and retrying")
+                        try {
+                            refreshSu()
+                            runMotorolaCommands(commands, description, minOutputLines, false, onResult)
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Unable to reopen root shell for retry ($description)", e)
+                            onResult(-1, emptyList())
+                        }
+                    } else {
+                        if (failed) {
+                            Log.e(TAG, "Motorola root-shell command failed after retry ($description, exit=$exitCode, outputLines=" + output.size + ")")
+                        }
+                        onResult(exitCode, output)
+                    }
+                }
+            })
+        } catch (e: Exception) {
+            Log.e(TAG, "Unable to queue Motorola root command ($description)", e)
+            if (retry) {
+                try {
+                    refreshSu()
+                    runMotorolaCommands(commands, description, minOutputLines, false, onResult)
+                } catch (retryError: Exception) {
+                    Log.e(TAG, "Unable to queue Motorola root command after shell restart ($description)", retryError)
+                    onResult(-1, emptyList())
+                }
+            } else {
+                onResult(-1, emptyList())
+            }
+        }
     }
 
     val executor: ExecutorService = Executors.newSingleThreadExecutor()
+
+    /** True when the selected control is the Motorola Qualcomm adaptive-charge driver. */
+    fun isMotorolaAdaptiveCharge(context: Context): Boolean {
+        return getCtrlFileData(context) == MOTOROLA_UPPER_LIMIT_FILE
+    }
 
     fun changeState(context: Context, chargeMode: Int) {
         val preferences = getPrefs(context)
         val alwaysWrite = preferences.getBoolean(PrefsFragment.KEY_ALWAYS_WRITE_CF, false)
 
         val file = getCtrlFileData(context)
+        val isMotorolaAdaptiveCharge = file == MOTOROLA_UPPER_LIMIT_FILE
+        // Writing upper_limit does not reliably stop charging on the Edge 50 Pro,
+        // so the app enforces the limit itself with force_charger_suspend.
+        if (isMotorolaAdaptiveCharge) {
+            setChangePending()
+            getSettings(context).edit()
+                    .putBoolean(MOTOROLA_LIMIT_HOLD, chargeMode == CHARGE_OFF).apply()
+            writeMotorolaSuspend(context)
+            return
+        }
+
         val newState = if (chargeMode == CHARGE_ON) {
             getCtrlEnabledData(context)
         } else {
@@ -93,12 +183,116 @@ object Utils {
         if (alwaysWrite) {
             suShell.addCommand(switchCommands)
         } else {
-            suShell.addCommand("cat $file", 0) { _, _, output ->
-                if (output.size == 0 || output[0] != newState) {
-                    setChangePending()
-                    suShell.addCommand(switchCommands)
+            suShell.addCommand("cat $file", 0, object : Shell.OnCommandResultListener {
+                override fun onCommandResult(commandCode: Int, exitCode: Int, output: List<String>) {
+                    if (output.size == 0 || output[0] != newState) {
+                        setChangePending()
+                        suShell.addCommand(switchCommands)
+                    }
                 }
-            }
+            })
+        }
+    }
+
+    fun isMotorolaLimitHolding(context: Context): Boolean {
+        return isMotorolaAdaptiveCharge(context)
+                && getSettings(context).getBoolean(MOTOROLA_LIMIT_HOLD, false)
+    }
+
+    fun clearMotorolaLimitHold(context: Context) {
+        getSettings(context).edit().putBoolean(MOTOROLA_LIMIT_HOLD, false).apply()
+    }
+
+    /** Recharge point; "no recharge" (0) would never release the charger, so use limit - 5. */
+    fun getMotorolaRechargeLevel(context: Context): Int {
+        val settings = getSettings(context)
+        val limit = settings.getInt(LIMIT, Constants.DEFAULT_LIMIT_PC)
+        val min = settings.getInt(MIN, limit - 2)
+        return if (min > 0) min else limit - 5
+    }
+
+    /**
+     * The only place that writes force_charger_suspend (1=suspend, 0=normal).
+     * With the limit enabled the limit decides; otherwise the manual switch does.
+     */
+    private fun writeMotorolaSuspend(context: Context) {
+        val settings = getSettings(context)
+        val suspend = if (settings.getBoolean(CHARGE_LIMIT_ENABLED, false)) {
+            settings.getBoolean(MOTOROLA_LIMIT_HOLD, false)
+        } else {
+            settings.getBoolean(DISABLE_CHARGE_NOW, false)
+        }
+        val value = if (suspend) "1" else "0"
+        val write = "echo \"$value\" > $MOTOROLA_FORCE_CHARGER_SUSPEND_FILE"
+
+        // Writing "1" again may not stop a charger that resumed by itself. If we
+        // are still charging, do what disabling/enabling the limit does: 0, then 1.
+        val now = System.currentTimeMillis()
+        val rearm = suspend && isStillCharging(context)
+                && now - lastMotorolaRearm >= MOTOROLA_REARM_INTERVAL_MS
+        if (rearm) lastMotorolaRearm = now
+
+        val commands = if (rearm) {
+            arrayOf("echo \"0\" > $MOTOROLA_FORCE_CHARGER_SUSPEND_FILE", "sleep 1", write)
+        } else {
+            arrayOf(write)
+        }
+        runMotorolaCommands(commands, "force_charger_suspend=$value, rearm=$rearm")
+    }
+
+    private fun isStillCharging(context: Context): Boolean {
+        val batteryIntent = context.applicationContext.registerReceiver(
+                null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        return batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ==
+                BatteryManager.BATTERY_STATUS_CHARGING
+    }
+
+    /**
+     * Run periodically by the service: enforce the limit and rewrite the wanted
+     * state in case the driver reset it.
+     */
+    fun verifyMotorolaAdaptiveChargeState(context: Context) {
+        if (!isMotorolaAdaptiveCharge(context)) return
+        if (!getSettings(context).getBoolean(CHARGE_LIMIT_ENABLED, false)) return
+        reapplyMotorolaChargeState(context)
+    }
+
+    fun setChargeNow(context: Context, disabled: Boolean) {
+        if (getCtrlFileData(context) == MOTOROLA_UPPER_LIMIT_FILE) {
+            getSettings(context).edit().putBoolean(DISABLE_CHARGE_NOW, disabled).apply()
+            writeMotorolaSuspend(context)
+        } else {
+            changeState(context, if (disabled) CHARGE_OFF else CHARGE_ON)
+        }
+    }
+
+    /**
+     * Apply the limit to the current battery level. Between the recharge point and
+     * the limit the previous decision is kept.
+     *
+     * @return true when the selected control file is Motorola's adaptive driver.
+     */
+    fun reapplyMotorolaChargeState(context: Context): Boolean {
+        if (getCtrlFileData(context) != MOTOROLA_UPPER_LIMIT_FILE) return false
+        val settings = getSettings(context)
+        val limit = settings.getInt(LIMIT, Constants.DEFAULT_LIMIT_PC)
+        val batteryIntent = context.applicationContext.registerReceiver(
+                null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = if (batteryIntent != null) getBatteryLevel(batteryIntent) else -1
+        if (settings.getBoolean(CHARGE_LIMIT_ENABLED, false) && level >= limit) {
+            changeState(context, CHARGE_OFF)
+        } else if (level < getMotorolaRechargeLevel(context)) {
+            changeState(context, CHARGE_ON)
+        } else {
+            writeMotorolaSuspend(context)
+        }
+        return true
+    }
+
+    /** Reapply the persisted switch state after Android has booted. */
+    fun applyChargeNowState(context: Context) {
+        if (getCtrlFileData(context) == MOTOROLA_UPPER_LIMIT_FILE) {
+            writeMotorolaSuspend(context)
         }
     }
 
@@ -181,13 +375,15 @@ object Utils {
 //        } catch (e: Exception) {
 //            Log.i("New reset method failed", e.message, e)
             // on Exception, fall back to conventional method
-            suShell.addCommand("dumpsys batterystats --reset", 0) { _, exitCode, _ ->
-                if (exitCode == 0) {
-                    Toast.makeText(context, R.string.stats_reset_success, Toast.LENGTH_SHORT).show()
-                } else {
-                    Log.e(TAG, "Statistics reset failed")
+            suShell.addCommand("dumpsys batterystats --reset", 0, object : Shell.OnCommandResultListener {
+                override fun onCommandResult(commandCode: Int, exitCode: Int, output: List<String>) {
+                    if (exitCode == 0) {
+                        Toast.makeText(context, R.string.stats_reset_success, Toast.LENGTH_SHORT).show()
+                    } else {
+                        Log.e(TAG, "Statistics reset failed")
+                    }
                 }
-            }
+            })
 //        }
     }
 
@@ -232,20 +428,52 @@ object Utils {
     }
 
     fun startServiceIfLimitEnabled(context: Context) {
-        if (getSettings(context).getBoolean(CHARGE_LIMIT_ENABLED, false)) {
-            if (getPrefs(context).getBoolean(PrefsFragment.KEY_DISABLE_AUTO_RECHARGE, false)) {
-                changeState(context, CHARGE_ON)
-            }
-            Handler().postDelayed({
-                if (isPhonePluggedIn(context)) {
-                    context.startService(Intent(context, ForegroundService::class.java))
-                    // display service enabled Toast message if not disabled in settings
-                    if (!getPrefs(context).getBoolean("hide_toast_on_service_changes", false)) {
-                        Toast.makeText(context, R.string.service_enabled, Toast.LENGTH_SHORT).show()
-                    }
-                }
-            }, CHARGING_CHANGE_TOLERANCE_MS)
+        val appContext = context.applicationContext
+        val enabled = getSettings(appContext).getBoolean(CHARGE_LIMIT_ENABLED, false)
+        Log.i(TAG, "Checking charge-limit service start; enabled=$enabled")
+        if (!enabled) return
+
+        // Preserve the existing auto-recharge preference behavior.
+        if (getPrefs(appContext).getBoolean(PrefsFragment.KEY_DISABLE_AUTO_RECHARGE, false)
+                && !isMotorolaAdaptiveCharge(appContext)) {
+            changeState(appContext, CHARGE_ON)
         }
+
+        val pluggedIn = try {
+            isPhonePluggedIn(appContext)
+        } catch (e: Exception) {
+            Log.e(TAG, "Unable to determine whether the device is plugged in", e)
+            false
+        }
+        Log.i(TAG, "Charge-limit service start; pluggedIn=$pluggedIn, running=${ForegroundService.isRunning}")
+
+        // Android 8+ does not deliver "power connected" to manifest receivers, so the
+        // service has to be running already when the charger is plugged in later.
+        if ((!pluggedIn && !isMotorolaLimitHolding(appContext) && Build.VERSION.SDK_INT < Build.VERSION_CODES.O)
+                || ForegroundService.isRunning || !serviceStartPending.compareAndSet(false, true)) return
+
+        try {
+            val serviceIntent = Intent(appContext, ForegroundService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                appContext.startForegroundService(serviceIntent)
+            } else {
+                appContext.startService(serviceIntent)
+            }
+            if (!getPrefs(appContext).getBoolean("hide_toast_on_service_changes", false)) {
+                Toast.makeText(appContext, R.string.service_enabled, Toast.LENGTH_SHORT).show()
+            }
+        } catch (e: Exception) {
+            serviceStartPending.set(false)
+            Log.e(TAG, "Unable to start charge-limit foreground service", e)
+        }
+    }
+
+    internal fun onForegroundServiceCreated() {
+        serviceStartPending.set(false)
+    }
+
+    internal fun onForegroundServiceDestroyed() {
+        serviceStartPending.set(false)
     }
 
     fun getPrefs(context: Context): SharedPreferences {
@@ -262,7 +490,8 @@ object Utils {
             ForegroundService.ignoreAutoReset()
         }
         context.stopService(Intent(context, ForegroundService::class.java))
-        if(!getPrefs(context).getBoolean(PrefsFragment.KEY_DISABLE_AUTO_RECHARGE, false)) {
+        if (isMotorolaAdaptiveCharge(context)
+                || !getPrefs(context).getBoolean(PrefsFragment.KEY_DISABLE_AUTO_RECHARGE, false)) {
             changeState(context, CHARGE_ON)
         }
         // display service disabled Toast message if not disabled in settings
@@ -361,7 +590,8 @@ object Utils {
     fun getCurrentVoltageThresholdAsync(context: Context, handler: Handler?){
         executor.submit {
             val voltageFile = getVoltageFile()
-            suShell.addCommand("cat $voltageFile", 0) { _, _, output ->
+            suShell.addCommand("cat $voltageFile", 0, object : Shell.OnCommandResultListener {
+                override fun onCommandResult(commandCode: Int, exitCode: Int, output: List<String>) {
                 if (output.size != 0 ) {
                     val voltage = output[0]
                     val sharedPrefs = getSettings(context)
@@ -376,7 +606,8 @@ object Utils {
                         handler.sendMessage(msg)
                     }
                 }
-            }
+                }
+            })
         }
     }
 

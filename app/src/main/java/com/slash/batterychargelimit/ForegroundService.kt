@@ -1,11 +1,15 @@
 package com.slash.batterychargelimit
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.IntentFilter
 import android.media.RingtoneManager
+import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.slash.batterychargelimit.Constants.INTENT_DISABLE_ACTION
@@ -30,10 +34,37 @@ class ForegroundService : Service() {
 
     private val settings by lazy(LazyThreadSafetyMode.NONE) {this.getSharedPreferences(SETTINGS, 0)}
     private val prefs by lazy(LazyThreadSafetyMode.NONE) {Utils.getPrefs(this)}
-    private val mNotifyBuilder by lazy(LazyThreadSafetyMode.NONE) { NotificationCompat.Builder(this, "Charge Limit State") }
+    private val mNotifyBuilder by lazy(LazyThreadSafetyMode.NONE) { NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID) }
     private var notifyID = 1
     private var autoResetActive = false
     private var batteryReceiver: BatteryReceiver? = null
+
+    // The Qualcomm adaptive-charge module can load after BOOT_COMPLETED and
+    // reset upper_limit/lower_limit. Retry while this plugged-in service lives.
+    private val startupReapplyHandler = android.os.Handler()
+    private var startupReapplyAttempt = 0
+    private val startupReapplyDelays = longArrayOf(1_000L, 3_000L, 7_000L, 15_000L)
+    private val startupReapplyRunnable = object : Runnable {
+        override fun run() {
+            if (!isRunning) return
+            Utils.reapplyMotorolaChargeState(this@ForegroundService)
+            if (startupReapplyAttempt < startupReapplyDelays.size) {
+                val delay = startupReapplyDelays[startupReapplyAttempt++]
+                startupReapplyHandler.postDelayed(this, delay)
+            }
+        }
+    }
+
+    // The kernel module may reset its parameters after startup. Check periodically
+    // while the foreground service is active, without rewriting matching values.
+    private val motorolaVerifyHandler = android.os.Handler()
+    private val motorolaVerifyRunnable = object : Runnable {
+        override fun run() {
+            if (!isRunning) return
+            Utils.verifyMotorolaAdaptiveChargeState(this@ForegroundService)
+            motorolaVerifyHandler.postDelayed(this, MOTOROLA_VERIFY_INTERVAL_MS)
+        }
+    }
 
     /**
      * Enables the automatic reset on service shutdown
@@ -42,8 +73,31 @@ class ForegroundService : Service() {
         autoResetActive = true
     }
 
+    private fun ensureNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val manager = getSystemService(NotificationManager::class.java)
+            if (manager.getNotificationChannel(NOTIFICATION_CHANNEL_ID) == null) {
+                val channel = NotificationChannel(
+                    NOTIFICATION_CHANNEL_ID,
+                    getString(R.string.app_name),
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = getString(R.string.please_wait)
+                    setShowBadge(false)
+                }
+                manager.createNotificationChannel(channel)
+                Log.i(TAG, "Created foreground notification channel: $NOTIFICATION_CHANNEL_ID")
+            }
+        }
+    }
+
     override fun onCreate() {
+        super.onCreate()
+        ensureNotificationChannel()
+
         isRunning = true
+        Utils.onForegroundServiceCreated()
+        Log.i(TAG, "Foreground service created; entering foreground state")
 
         notifyID = 1
         settings.edit().putBoolean(NOTIFICATION_LIVE, true).apply()
@@ -61,11 +115,16 @@ class ForegroundService : Service() {
 
         batteryReceiver = BatteryReceiver(this@ForegroundService)
         registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+
+        // Also apply immediately; delayed retries cover late driver initialization.
+        Utils.reapplyMotorolaChargeState(this)
+        startupReapplyHandler.postDelayed(startupReapplyRunnable, startupReapplyDelays[startupReapplyAttempt++])
+        motorolaVerifyHandler.postDelayed(motorolaVerifyRunnable, MOTOROLA_VERIFY_INTERVAL_MS)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ignoreAutoReset = false
-        return super.onStartCommand(intent, flags, startId)
+        return START_STICKY
     }
 
     fun setNotificationActionText(actionText: String) {
@@ -111,6 +170,8 @@ class ForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        startupReapplyHandler.removeCallbacks(startupReapplyRunnable)
+        motorolaVerifyHandler.removeCallbacks(motorolaVerifyRunnable)
         if (autoResetActive && !ignoreAutoReset && prefs.getBoolean(PrefsFragment.KEY_AUTO_RESET_STATS, false)) {
             Utils.resetBatteryStats(this)
         }
@@ -126,6 +187,8 @@ class ForegroundService : Service() {
         batteryReceiver = null
 
         isRunning = false
+        Utils.onForegroundServiceDestroyed()
+        Log.i(TAG, "Foreground service destroyed")
     }
 
     override fun onBind(intent: Intent): IBinder? {
@@ -133,16 +196,19 @@ class ForegroundService : Service() {
     }
 
     companion object {
+        private const val TAG = "BatteryChargeLimitService"
+        private const val NOTIFICATION_CHANNEL_ID = "Charge Limit State"
+        private const val MOTOROLA_VERIFY_INTERVAL_MS = 30_000L
         /**
          * Returns whether the service is running right now
          *
-         * @return Whether service is running
+         * @return Whether the service is running
          */
         var isRunning = false
         private var ignoreAutoReset = false
 
         /**
-         * Ignore the automatic reset when service is shut down the next time
+         * Ignore the automatic reset when the service is shut down the next time
          */
         internal fun ignoreAutoReset() {
             ignoreAutoReset = true

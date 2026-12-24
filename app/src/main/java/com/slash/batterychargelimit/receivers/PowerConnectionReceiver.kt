@@ -45,6 +45,9 @@ class PowerConnectionReceiver : BroadcastReceiver() {
             Log.d("Power State", "ACTION_POWER_CONNECTED")
             Utils.startServiceIfLimitEnabled(context)
         } else if (action == Intent.ACTION_POWER_DISCONNECTED) {
+            // Suspending the charger can itself report "disconnected". Keep the
+            // service running so it can resume charging at the recharge point.
+            if (Utils.isMotorolaLimitHolding(context)) return
             Log.d("Power State", "ACTION_POWER_DISCONNECTED")
             Utils.stopService(context, false)
         }

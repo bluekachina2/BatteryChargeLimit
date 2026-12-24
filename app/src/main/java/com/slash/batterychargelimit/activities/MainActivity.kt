@@ -3,6 +3,7 @@ package com.slash.batterychargelimit.activities
 import android.content.*
 import android.content.pm.PackageManager
 import android.os.BatteryManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Message
@@ -180,9 +181,11 @@ class MainActivity : AppCompatActivity() {
         if (!prefs.getBoolean(getString(R.string.previously_started), false)) {
             // whitelist App for Doze Mode
             Utils.suShell.addCommand("dumpsys deviceidle whitelist +com.slash.batterychargelimit",
-                    0) { _, _, _ ->
-                prefs.edit().putBoolean(getString(R.string.previously_started), true).apply()
-            }
+                    0, object : Shell.OnCommandResultListener {
+                override fun onCommandResult(commandCode: Int, exitCode: Int, output: List<String>) {
+                    prefs.edit().putBoolean(getString(R.string.previously_started), true).apply()
+                }
+            })
         }
     }
 
@@ -224,7 +227,7 @@ class MainActivity : AppCompatActivity() {
         val isChargeLimitEnabled = settings.getBoolean(CHARGE_LIMIT_ENABLED, false)
 
         if (isChargeLimitEnabled && Utils.isPhonePluggedIn(this)) {
-            this.startService(Intent(this, ForegroundService::class.java))
+            Utils.startServiceIfLimitEnabled(this)
         }
 
         val resetBatteryStatsButton = findViewById<Button>(R.id.reset_battery_stats)
@@ -242,6 +245,10 @@ class MainActivity : AppCompatActivity() {
         limitByVoltageSwitch.setOnCheckedChangeListener(switchListener)
         maxPicker.setOnValueChangedListener { _, _, max ->
             Utils.setLimit(max, settings)
+            // Apply the new Motorola sysfs thresholds immediately. Do not rely
+            // only on BatteryReceiver's preference listener: it may not be
+            // running (or may be between state transitions) when the value changes.
+            Utils.reapplyMotorolaChargeState(this@MainActivity)
             maxText.text = getString(R.string.limit, max)
             val min = settings.getInt(MIN, max - 2)
             minPicker.maxValue = max
@@ -250,11 +257,15 @@ class MainActivity : AppCompatActivity() {
             if (!ForegroundService.isRunning) {
                 Utils.startServiceIfLimitEnabled(this)
             }
+            setStatusCTRLFileData()
         }
 
         minPicker.setOnValueChangedListener { _, _, min ->
             settings.edit().putInt(MIN, min).apply()
+            // The recharge threshold is also a live driver setting.
+            Utils.reapplyMotorolaChargeState(this@MainActivity)
             updateMinText(min)
+            setStatusCTRLFileData()
         }
         resetBatteryStatsButton.setOnClickListener { Utils.resetBatteryStats(this@MainActivity) }
 //        autoResetSwitch.setOnCheckedChangeListener { _, isChecked ->
@@ -286,15 +297,16 @@ class MainActivity : AppCompatActivity() {
                         Utils.stopService(context)
                         enableSwitches(listOf(disableChargeSwitch, limitByVoltageSwitch))
                     }
+                    setStatusCTRLFileData()
                     EnableWidgetIntentReceiver.updateWidget(context, isChecked)
                 }
                 R.id.disable_charge_switch -> {
                     if (isChecked) {
-                        Utils.changeState(this@MainActivity, Utils.CHARGE_OFF)
+                        Utils.setChargeNow(this@MainActivity, true)
                         settings.edit().putBoolean(DISABLE_CHARGE_NOW, true).apply()
                         disableSwitches(listOf(enableSwitch, limitByVoltageSwitch))
                     } else {
-                        Utils.changeState(this@MainActivity, Utils.CHARGE_ON)
+                        Utils.setChargeNow(this@MainActivity, false)
                         settings.edit().putBoolean(DISABLE_CHARGE_NOW, false).apply()
                         enableSwitches(listOf(enableSwitch, limitByVoltageSwitch))
                     }
@@ -354,8 +366,20 @@ class MainActivity : AppCompatActivity() {
                         statusText.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.orange))
                     }
                     BatteryManager.BATTERY_STATUS_FULL -> {
-                        statusText.setText(R.string.full)
-                        statusText.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.darkGreen))
+                        // Some devices (including Motorola's adaptive-charge driver)
+                        // report FULL at 100% even while the configured charge ceiling
+                        // is actively blocking further charging. Reflect the charge-limit
+                        // state in the UI instead of showing FULL in green.
+                        val batteryLevel = Utils.getBatteryLevel(intent)
+                        val limitEnabled = settings.getBoolean(CHARGE_LIMIT_ENABLED, false)
+                        val chargeLimit = settings.getInt(LIMIT, Constants.DEFAULT_LIMIT_PC)
+                        if (limitEnabled && batteryLevel >= chargeLimit) {
+                            statusText.setText(R.string.not_charging)
+                            statusText.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.orange))
+                        } else {
+                            statusText.setText(R.string.full)
+                            statusText.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.darkGreen))
+                        }
                     }
                     BatteryManager.BATTERY_STATUS_NOT_CHARGING -> {
                         statusText.setText(R.string.not_charging)
@@ -372,8 +396,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateBatteryInfo(intent: Intent) {
-        batteryInfo.text = String.format(" (%s)", Utils.getBatteryInfo(this, intent,
-                prefs.getBoolean(PrefsFragment.KEY_TEMP_FAHRENHEIT, false)))
+        val batteryInfoText = Utils.getBatteryInfo(this, intent,
+                prefs.getBoolean(PrefsFragment.KEY_TEMP_FAHRENHEIT, false))
+        val currentText = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            val batteryManager = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+            val currentMicroAmps = batteryManager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
+            if (currentMicroAmps != Int.MIN_VALUE) {
+                // Android reports battery current in microamps: positive while charging,
+                // negative while discharging. Convert to mA without discarding the sign.
+                getString(R.string.battery_current, currentMicroAmps / 1000)
+            } else {
+                getString(R.string.battery_current_unavailable)
+            }
+        } else {
+            getString(R.string.battery_current_unavailable)
+        }
+        batteryInfo.text = String.format(" (%s), %s", batteryInfoText, currentText)
     }
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
@@ -456,11 +494,18 @@ class MainActivity : AppCompatActivity() {
 
     fun setStatusCTRLFileData() {
         val statusCTRLData = findViewById<TextView>(R.id.status_ctrl_data)
-        statusCTRLData.text = String.format("%s, %s, %s",
-                Utils.getCtrlFileData(this),
-                Utils.getCtrlEnabledData(this),
-                Utils.getCtrlDisabledData(this)
-        )
+        val controlFile = Utils.getCtrlFileData(this)
+        if (controlFile == "/sys/module/qpnp_adaptive_charge/parameters/upper_limit") {
+            // For Motorola adaptive charging, show the live values selected in the
+            // app rather than the static control-file defaults from control_files.json.
+            statusCTRLData.text = "force_charger_suspend (app-enforced limit)"
+        } else {
+            statusCTRLData.text = String.format("%s, %s, %s",
+                    controlFile,
+                    Utils.getCtrlEnabledData(this),
+                    Utils.getCtrlDisabledData(this)
+            )
+        }
     }
 
     companion object {
