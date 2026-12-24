@@ -48,6 +48,10 @@ object Utils {
     /** True while the charge limit (not the manual switch) is holding the charger suspended. */
     private const val MOTOROLA_LIMIT_HOLD = "motorola_limit_hold"
 
+    // Toggling suspend off/on is rate limited, in case the status stays "charging"
+    private const val MOTOROLA_REARM_INTERVAL_MS = 60_000L
+    private var lastMotorolaRearm = 0L
+
     // remember pending state change
     private var changePending: Long = 0
 
@@ -219,10 +223,28 @@ object Utils {
             settings.getBoolean(DISABLE_CHARGE_NOW, false)
         }
         val value = if (suspend) "1" else "0"
-        runMotorolaCommands(
-                arrayOf("echo \"$value\" > $MOTOROLA_FORCE_CHARGER_SUSPEND_FILE"),
-                "force_charger_suspend=$value"
-        )
+        val write = "echo \"$value\" > $MOTOROLA_FORCE_CHARGER_SUSPEND_FILE"
+
+        // Writing "1" again may not stop a charger that resumed by itself. If we
+        // are still charging, do what disabling/enabling the limit does: 0, then 1.
+        val now = System.currentTimeMillis()
+        val rearm = suspend && isStillCharging(context)
+                && now - lastMotorolaRearm >= MOTOROLA_REARM_INTERVAL_MS
+        if (rearm) lastMotorolaRearm = now
+
+        val commands = if (rearm) {
+            arrayOf("echo \"0\" > $MOTOROLA_FORCE_CHARGER_SUSPEND_FILE", "sleep 1", write)
+        } else {
+            arrayOf(write)
+        }
+        runMotorolaCommands(commands, "force_charger_suspend=$value, rearm=$rearm")
+    }
+
+    private fun isStillCharging(context: Context): Boolean {
+        val batteryIntent = context.applicationContext.registerReceiver(
+                null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        return batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ==
+                BatteryManager.BATTERY_STATUS_CHARGING
     }
 
     /**
